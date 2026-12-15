@@ -310,6 +310,22 @@ def probe_state(path: Path, timeout: float) -> dict | None:
     }
 
 
+def _canon_langs(langs):
+    """Canonical view of a language list for verify comparisons.
+
+    languagePolicy.normalize_lang_code maps 3-letter / name-form tags
+    ('eng', 'English') onto their 2-letter canonical code ('en'), so the
+    probe-vs-expected comparison treats 639-2/B and 639-1 forms of the
+    same language as equal. Unrecognised or compound values fall back to
+    the lowercased raw string, so genuinely different tags still fail.
+    """
+    out = []
+    for x in langs or []:
+        c = lp.normalize_lang_code(x)
+        out.append(c if c else (str(x).strip().lower() if x is not None else "unknown"))
+    return sorted(out)
+
+
 def verify_file(path: Path, expected: dict, video_before: int, timeout: float) -> tuple[bool, str, dict | None]:
     st = probe_state(path, timeout)
     if st is None:
@@ -318,11 +334,11 @@ def verify_file(path: Path, expected: dict, video_before: int, timeout: float) -
         return False, "video track count changed (%d -> %d)" % (video_before, st["video_count"]), st
     if st["audio_count"] != expected["audio_count"]:
         return False, "audio count %d != expected %d" % (st["audio_count"], expected["audio_count"]), st
-    if st["audio_langs"] != expected["audio_langs"]:
+    if _canon_langs(st["audio_langs"]) != _canon_langs(expected["audio_langs"]):
         return False, "audio langs %s != expected %s" % (st["audio_langs"], expected["audio_langs"]), st
     if st["sub_count"] != expected["sub_count"]:
         return False, "sub count %d != expected %d" % (st["sub_count"], expected["sub_count"]), st
-    if st["sub_langs"] != expected["sub_langs"]:
+    if _canon_langs(st["sub_langs"]) != _canon_langs(expected["sub_langs"]):
         return False, "sub langs %s != expected %s" % (st["sub_langs"], expected["sub_langs"]), st
     if expected["default_audio_pos"] is not None:
         if st["audio_defaults"] != [expected["default_audio_pos"]]:

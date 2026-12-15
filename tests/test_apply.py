@@ -664,3 +664,44 @@ def test_skip_status_does_not_count_as_failure(tmp_path, monkeypatch):
     rc = avm.main()
     assert len(calls) == 7                      # skips never trip the thresholds
     assert rc == 1                              # but a skip still marks the run "not clean"
+# --------------------------------------------------------------------------- #
+# language-code normalisation in verify (fix/verify-lang-code-normalisation)
+# --------------------------------------------------------------------------- #
+def test_verify_accepts_three_letter_form_of_expected_lang(tmp_path, monkeypatch):
+    """A 639-2/B tag ('eng') probed post-apply must verify equal to the
+    expected 639-1 form ('en') — same language, different tag format."""
+    p = tmp_path / "x.mkv"
+    p.write_bytes(b"ORIGINALBYTES")
+    item = make_item(p, [("en", True)], [])
+    pl = avm.plan_file(item, "English", "English", "English")
+    after = make_item(p, [("eng", True)], [])  # muxer wrote the 3-letter form
+    raw_after = {"streams": [{"codec_type": "video"}]}
+    _mock_tools(monkeypatch, after, raw_after)
+    res = avm.apply_file(pl, item, probe_timeout=5)
+    assert res["status"] != "failed_verify"
+
+
+def test_verify_accepts_sub_lang_form_variant(tmp_path, monkeypatch):
+    """The same normalisation applies to subtitle language lists."""
+    p = tmp_path / "x.mkv"
+    p.write_bytes(b"ORIGINALBYTES")
+    item = make_item(p, [("en", True)], ["en"])
+    pl = avm.plan_file(item, "English", "English", "English")
+    after = make_item(p, [("en", True)], ["eng"])
+    raw_after = {"streams": [{"codec_type": "video"}]}
+    _mock_tools(monkeypatch, after, raw_after)
+    res = avm.apply_file(pl, item, probe_timeout=5)
+    assert res["status"] != "failed_verify"
+
+
+def test_verify_still_rejects_genuinely_different_lang(tmp_path, monkeypatch):
+    """Normalisation must NOT mask a real language mismatch ('en' vs 'ja')."""
+    p = tmp_path / "x.mkv"
+    p.write_bytes(b"ORIGINALBYTES")
+    item = make_item(p, [("en", True)], [])
+    pl = avm.plan_file(item, "English", "English", "English")
+    after = make_item(p, [("ja", True)], [])
+    raw_after = {"streams": [{"codec_type": "video"}]}
+    _mock_tools(monkeypatch, after, raw_after)
+    res = avm.apply_file(pl, item, probe_timeout=5)
+    assert res["status"] == "failed_verify"
