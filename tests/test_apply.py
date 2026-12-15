@@ -207,7 +207,7 @@ def test_apply_happy_path_with_backup_atomic_swap(tmp_path, monkeypatch):
     # backup kept, original replaced with muxed content
     assert (tmp_path / "x.mkv.orig").read_bytes() == b"ORIGINALBYTES"
     assert p.read_bytes() == b"MUXED"
-    assert not (tmp_path / "x.mkv.tmp-fix").exists()
+    assert not avm.tmp_path(p).exists()
 
 
 def test_apply_mkmerge_fails_restores_backup(tmp_path, monkeypatch):
@@ -474,7 +474,7 @@ def _fake_tools(monkeypatch, fail_mkvmerge: bool):
         name = cmd[0]
         if name == "ffprobe":
             p = Path(cmd[-1])
-            payload = after_json(p) if p.name.endswith(avm.TMP_SUFFIX) else before_json(p)
+            payload = after_json(p) if p.name.endswith(avm.TMP_MARKER + p.suffix) else before_json(p)
             return subprocess.CompletedProcess(cmd, 0, stdout=payload)
         if name == "mkvmerge":
             if fail_mkvmerge:
@@ -508,7 +508,7 @@ def test_main_apply_end_to_end_ok(tmp_path, monkeypatch, capsys):
     # original replaced with muxed content, pristine backup kept, no temp left
     assert vid.read_bytes() == b"ORIGINALBYTESMUXED"
     assert (media / "Show - S01E01.mkv.orig").read_bytes() == b"ORIGINALBYTES"
-    assert not (media / "Show - S01E01.mkv.tmp-fix").exists()
+    assert not avm.tmp_path(vid).exists()
     # muxer got the right per-type removals as GLOBAL keep-lists:
     # fre audio (global 2) + fre sub (global 4) dropped; eng audio 1 + eng sub 3 kept
     mg = [c for c in cmds if c[0] == "mkvmerge"]
@@ -540,7 +540,7 @@ def test_main_apply_end_to_end_failure_restores(tmp_path, monkeypatch):
     # original byte-identical, backup cleaned up, no temp left
     assert vid.read_bytes() == b"ORIGINALBYTES"
     assert not (media / "Show - S01E01.mkv.orig").exists()
-    assert not (media / "Show - S01E01.mkv.tmp-fix").exists()
+    assert not avm.tmp_path(vid).exists()
     reports = list(outdir.glob("apply_*.json"))
     assert reports and json.loads(reports[0].read_text())["rc"] == 1
 
@@ -615,7 +615,7 @@ def test_consecutive_threshold_default_stops_at_five(tmp_path, monkeypatch):
     for f in files[5:]:
         assert f.read_bytes() == b"ORIGINALBYTES"
         assert not (f.parent / (f.name + ".orig")).exists()
-        assert not (f.parent / (f.name + ".tmp-fix")).exists()
+        assert not avm.tmp_path(f).exists()
 
 
 def test_consecutive_counter_resets_on_success(tmp_path, monkeypatch):
@@ -705,3 +705,62 @@ def test_verify_still_rejects_genuinely_different_lang(tmp_path, monkeypatch):
     _mock_tools(monkeypatch, after, raw_after)
     res = avm.apply_file(pl, item, probe_timeout=5)
     assert res["status"] == "failed_verify"
+
+
+# --------------------------------------------------------------------------- #
+# BUG-6 regression (2026-12-15): length-safe temp/backup naming. An appended
+# suffix on an over-long media name overflows NAME_MAX (255 bytes per path
+# component); every syscall on the tmp path then raises ENAMETOOLONG, and the
+# ENAMETOOLONG raised from _restore's unlink escaped apply_file, killing the
+# whole drive's apply (A16000, runs 2026-11-29 / 12-06 / 12-13).
+# --------------------------------------------------------------------------- #
+def test_tmp_path_never_overflows_name_max():
+    for base_len in (100, 249, 254, 300):
+        stem = "X" * (base_len - 4)            # + ".mkv" => base_len-byte name
+        src = Path("/mnt/A16000/anime") / (stem + ".mkv")
+        t = avm.tmp_path(src)
+        assert len(t.name.encode("utf-8")) <= avm.NAME_MAX
+        assert t.name != src.name               # never collides with the source
+        assert t.suffix == ".mkv"               # mkvmerge format inference survives
+        assert t.parent == src.parent           # same dir (free-space gate assumes it)
+
+
+def test_tmp_path_multibyte_truncation_stays_valid_utf8():
+    stem = "あ" * 200                            # 3-byte chars; truncation lands mid-char
+    src = Path("/tmp/x") / (stem + ".mkv")
+    t = avm.tmp_path(src)
+    assert len(t.name.encode("utf-8")) <= avm.NAME_MAX
+    assert t.name.endswith(avm.TMP_MARKER + ".mkv")
+    t.name.encode("utf-8").decode("utf-8")       # clean decode, no replacement chars
+
+
+def test_apply_file_long_name_no_enametoolong(tmp_path, monkeypatch):
+    """The exact A16000 crash shape: a 249-byte filename must apply cleanly."""
+    stem = "L" * 245                               # 249-byte name incl. ".mkv"
+    p = tmp_path / (stem + ".mkv")
+    p.write_bytes(b"ORIGINALBYTES")
+    item = make_item(p, [("jpn", True), ("eng", False)], [])
+    pl = avm.plan_file(item, "English", "English", "English")
+    _mock_tools(monkeypatch, make_item(p, [("eng", True)], []),
+                {"streams": [{"codec_type": "video"}]})
+    res = avm.apply_file(pl, item, probe_timeout=5)  # must NOT raise ENAMETOOLONG
+    assert res["status"] == "ok", res
+    assert p.read_bytes() == b"MUXED"                 # tmp written + atomically swapped
+    assert not avm.tmp_path(p).exists()               # temp cleaned up
+
+
+def test_main_survives_apply_file_exception(tmp_path, monkeypatch):
+    """Belt-and-braces: even if apply_file ever raises, the batch must continue."""
+    _mk_n_files(tmp_path / "media" / "Show", 3)
+    _fake_tools(monkeypatch, fail_mkvmerge=False)
+    calls = []
+
+    def boom(pinfo, item, probe_timeout, backup=True):
+        calls.append(pinfo["path"])
+        raise OSError(36, "Filename too long")
+
+    monkeypatch.setattr(avm, "apply_file", boom)
+    monkeypatch.setattr("sys.argv", _main_argv(tmp_path / "media", tmp_path / "out"))
+    rc = avm.main()
+    assert len(calls) == 3          # every file attempted despite the raises
+    assert rc == 1                  # run completed; failures recorded, not a crash
