@@ -14,7 +14,7 @@ Applies the SAME tri-state policy the dry-run runner reports
 
 mkvmerge syntax note (empirically verified on mkvtoolnix 84.0, 2026-10-29):
   * there is NO `-y` overwrite flag — `-y` means `--sync TID:d` and BREAKS the run.
-    Overwrite is automatic; we also unlink any stale .tmp-fix before muxing.
+    Overwrite is automatic; we also unlink any stale temp (name.tmp<ext>) before muxing.
   * there is NO `--no-a:<n>` / `--no-s:<n>` per-track exclusion. Track selection is a
     POSITIVE keep-list over GLOBAL 0-based track IDs (== ffprobe stream index):
     `-a 1,2` keeps only those audios, `-A` drops all audios; `-s 3,4` / `-S` for subs.
@@ -42,8 +42,9 @@ Safety contract (user rules, 2026-10-28):
     now requires a full stream-copy re-mux (157-class DEF files are rewritten
     once, ~file size of extra disk, a few minutes per 4 GB file) because the
     mkvpropedit 84.0 build in the container cannot set flags reliably.
-  * Write to <file>.tmp-fix, verify with ffprobe (video count, audio/subtitle set, default flag),
-    then atomic os.replace onto the original
+  * Write to a LENGTH-SAFE temp name (<stem>.tmp<ext>; see tmp_path — never a naive
+    append, which overflows NAME_MAX on over-long names), verify with ffprobe (video
+    count, audio/subtitle set, default flag), then atomic os.replace onto the original
   * Any verification failure -> auto-restore from .orig; the failure is counted
     and the batch CONTINUES until a failure threshold trips (see below)
 
@@ -82,7 +83,30 @@ import languagePolicy as lp
 import runVideoMetadata as rv  # classify() + analyze_file() — single probe/classify source
 
 BACKUP_SUFFIX = ".orig"
-TMP_SUFFIX = ".tmp-fix"
+# Length-safe temp naming (BUG-6, 2026-12-15): never APPEND to the source name.
+# An over-long name + suffix overflows NAME_MAX (255 bytes per path component on
+# ext4/CIFS/SMB) and EVERY syscall on the tmp path then raises ENAMETOOLONG —
+# including the unlink inside _restore's error handler, which escaped apply_file
+# and killed the whole drive's apply (A16000: runs 2026-11-29, 12-06, 12-13;
+# trigger file 249 bytes + ".tmp-fix" = 257). tmp_path() instead truncates the
+# STEM so the tmp component is length-neutral, keeps the original suffix (mkvmerge
+# infers the output format from it), and inserts a ".tmp" marker so tmp != src.
+NAME_MAX = 255
+TMP_MARKER = ".tmp"
+
+
+def tmp_path(src) -> Path:
+    """Length-safe temp path for src's mux output — never overflows NAME_MAX.
+
+    Truncates the stem in BYTES (on a char boundary) so len(tmp.name) stays
+    <= NAME_MAX for ANY source name; keeps src's suffix so mkvmerge/ffmpeg still
+    infer the container format; always differs from src.
+    """
+    src = Path(src)
+    suffix = src.suffix
+    budget = max(1, NAME_MAX - len(TMP_MARKER.encode("utf-8")) - len(suffix.encode("utf-8")))
+    stem = src.stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    return src.with_name(stem + TMP_MARKER + suffix)
 MARGIN_GIB_DEFAULT = 2.0
 
 # A restat-able track language: ISO 639-1/2 (2-3 letters) with an optional
@@ -414,8 +438,13 @@ def build_mkvmerge_cmd(pinfo: dict, out: str, inpath: str) -> list:
 def apply_file(pinfo: dict, item: dict, probe_timeout: float, backup: bool = True) -> dict:
     """Apply one planned file. Returns a result dict (never raises)."""
     src = Path(pinfo["path"])
-    bak = Path(str(src) + BACKUP_SUFFIX)
-    tmp = Path(str(src) + TMP_SUFFIX)
+    # Length-safe backup name (BUG-6 class): truncate the FULL name in bytes so
+    # name+suffix never overflows NAME_MAX. Short names are unchanged
+    # (name[:250] == name -> "<name>.orig"); a 251-255-byte source name would
+    # otherwise make "<name>.orig" overflow and ENAMETOOLONG every syscall on it.
+    nb = src.name.encode("utf-8")[:NAME_MAX - len(BACKUP_SUFFIX)]
+    bak = src.with_name(nb.decode("utf-8", errors="ignore") + BACKUP_SUFFIX)
+    tmp = tmp_path(src)
     res = {"path": str(src), "status": "ok", "detail": "", "actions": list(pinfo["actions"])}
     try:
         # 1) backup (never clobber an existing original backup)
@@ -439,7 +468,7 @@ def apply_file(pinfo: dict, item: dict, probe_timeout: float, backup: bool = Tru
         )
         if needs_mux:
             if tmp.exists():
-                tmp.unlink()  # never feed a stale/partial output file to the muxer
+                tmp.unlink(missing_ok=True)  # never feed a stale/partial output file to the muxer
             cmd = build_mkvmerge_cmd(pinfo, out=str(tmp), inpath=str(src))
             _run(cmd, res)
             if res["status"] != "ok":
@@ -478,7 +507,11 @@ def _run(cmd: list, res: dict) -> None:
 
 
 def _restore(src: Path, bak: Path | None, tmp: Path) -> None:
-    tmp.unlink(missing_ok=True)
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass  # cleanup must never raise (BUG-6: ENAMETOOLONG from unlink escaped
+              # apply_file via this path and killed the whole drive's apply)
     if bak is not None and Path(bak).exists():
         try:
             os.replace(bak, src)
@@ -624,7 +657,11 @@ def main():
     for i, p in enumerate(sorted(actionable, key=lambda x: x["path"]), 1):
         print("[%d/%d] %s" % (i, len(actionable), p["path"]))
         it = next(x for x in items if x["path"] == p["path"])
-        res = apply_file(p, it, args.probe_timeout, backup=args.backup)
+        try:
+            res = apply_file(p, it, args.probe_timeout, backup=args.backup)
+        except Exception as e:  # apply_file must never raise (contract); enforce
+            res = {"path": p["path"], "status": "failed_exception",   # at the call site too
+                   "detail": repr(e), "actions": list(p["actions"])}
         results.append(res)
         tag = res["status"].upper().ljust(20)
         print("    -> %s %s" % (tag, res.get("detail", "")))
