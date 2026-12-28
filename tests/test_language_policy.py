@@ -100,6 +100,16 @@ def test_lang_state_unrecognized_is_ambiguous_not_confirmed():
     assert lp.lang_state("xyzzy", "English") == "ambiguous"
 
 
+@pytest.mark.parametrize("raw", ["enm", "ENM", " enm "])
+def test_lang_state_enm_held_as_ambiguous_not_removable(raw):
+    """Issue #5: enm (Middle English) is suspected-English and must NEVER be
+    classified as 'confirmed' (removable), while remaining distinct from 'en'."""
+    assert lp.normalize_lang_code(raw) == "enm"
+    assert lp.matches_whitelist(raw, "English") is False
+    assert lp.lang_state(raw, "English") == "ambiguous"
+    assert lp.lang_state(raw, "enm") == "keep"
+
+
 def test_lang_state_multi_entry_whitelist():
     w = "English, Japanese, Korean"
     assert lp.lang_state("eng", w) == "keep"
@@ -217,6 +227,16 @@ def test_sub_risk2_suspected_english_never_removed(no_external):
     assert no_external == []
 
 
+def test_sub_enm_suspected_english_never_removed(no_external):
+    # Issue #5: 'enm' (Middle English) must be held for human review, never dropped
+    r = fvm.attempt_remove_non_whitelisted_subs(_item(subs=["en", "enm"]), "English")
+    assert r["success"] is False
+    assert no_external == []
+    r_only = fvm.attempt_remove_non_whitelisted_subs(_item(subs=["enm"]), "English")
+    assert r_only["success"] is False
+    assert no_external == []
+
+
 def test_sub_bug5_und_kept(no_external):
     # BUG-5: 'und' must never be auto-removed; nothing confirmed -> no-op
     r = fvm.attempt_remove_non_whitelisted_subs(_item(subs=["en", "und"]), "English")
@@ -247,6 +267,13 @@ def test_audio_never_removes_all(no_external):
 def test_audio_risk2_labels_kept(no_external):
     # RISK-2 audio: 'Stereo' is a channel label (possibly English alt-audio) -> KEEP
     r = fvm.attempt_remove_non_whitelisted_audio(_item(audio=["eng", "Stereo"]), "English")
+    assert r["success"] is False
+    assert no_external == []
+
+
+def test_audio_enm_suspected_english_kept(no_external):
+    # Issue #5: 'enm' audio track must be held, never stripped
+    r = fvm.attempt_remove_non_whitelisted_audio(_item(audio=["eng", "enm"]), "English")
     assert r["success"] is False
     assert no_external == []
 

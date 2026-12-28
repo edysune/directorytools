@@ -91,7 +91,7 @@ _LANG_TOKEN_TO_CODE = {
     "may": "ms", "msa": "ms", "ms": "ms",   # Malay
     "dut": "nl",                                  # Dutch (639-1)
     "nob": "nb", "nor": "nb", "nb": "nb", "nn": "nb",   # Norwegian
-    "enm": "enm",                                  # Middle English (NOT English)
+    "enm": "enm",                                  # Middle English (NOT English; held as ambiguous in lang_state, issue #5)
     "est": "et", "et": "et",                       # Estonian
     "lit": "lt", "lt": "lt",                       # Lithuanian
     "lav": "lv", "lv": "lv",                       # Latvian
@@ -187,22 +187,34 @@ def matches_whitelist(lang, whitelist: str) -> bool:
     return False
 
 
+# Recognized language codes that must NOT be auto-removed as confirmed
+# non-whitelisted tracks (suspected-English / historical English — issue #5).
+# Kept in _LANG_TOKEN_TO_CODE so normalize_lang_code("enm") stays distinct
+# from "en", while lang_state() holds them on the EXCLUDE list for review
+# unless explicitly whitelisted.
+AMBIGUOUS_CODES = frozenset({"enm"})
+
+
 def lang_state(lang, whitelist: str) -> str:
     """Classify one track's language value:
 
     'ambiguous' — never removed (EXCLUDE list, human review). Covers
-                  untagged/und, leak tokens, title-like compounds, and ANY
+                  untagged/und, leak tokens, title-like compounds, ANY
                   single token we cannot positively recognize as a specific
-                  language (conservative per user policy: when in doubt, keep).
+                  language, and recognized suspected-English codes such as
+                  'enm' (conservative per user policy: when in doubt, keep).
     'keep'      — confirmed + whitelisted
     'confirmed' — confirmed + non-whitelisted (removable)
     """
     if is_ambiguous_lang(lang):
         return "ambiguous"
-    if normalize_lang_code(lang) is None:
+    code = normalize_lang_code(lang)
+    if code is None:
         return "ambiguous"         # not a recognized language token -> keep (conservative)
     if matches_whitelist(lang, whitelist):
         return "keep"
+    if code in AMBIGUOUS_CODES:
+        return "ambiguous"         # suspected-English (e.g. enm) -> hold for human review
     return "confirmed"
 
 
